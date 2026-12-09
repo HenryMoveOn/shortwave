@@ -19,8 +19,6 @@
 #import <sys/time.h>
 #import <time.h>
 
-#define NH_DIAG_PATH "/var/tmp/NotifyHapticDiag.log"
-
 extern void AudioServicesPlaySystemSoundWithVibration(SystemSoundID inSystemSoundID,
                                                       id inUserInfo,
                                                       CFDictionaryRef inVibrationPattern);
@@ -45,19 +43,7 @@ static void NHDiag(const char *format, ...) {
     vsnprintf(message, sizeof(message), format, args);
     va_end(args);
 
-    FILE *file = fopen(NH_DIAG_PATH, "a");
-    if (file == NULL) {
-        return;
-    }
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    struct tm broken;
-    time_t seconds = now.tv_sec;
-    localtime_r(&seconds, &broken);
-    fprintf(file, "%02d:%02d:%02d.%03d %-20s %s\n",
-            broken.tm_hour, broken.tm_min, broken.tm_sec, (int)(now.tv_usec / 1000),
-            getprogname(), message);
-    fclose(file);
+    os_log_with_type(TweakLog(), OS_LOG_TYPE_DEFAULT, "%{public}s", message);
 }
 
 // 只保留前 14 层，够看出是通知还是来电那条链。
