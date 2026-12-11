@@ -1,0 +1,5 @@
+Tools/inspect-audio
+Tools/inspect-audio-arm64
+Tools/vibprobe
+Tools/*.o
+Tools/*.dSYM/

@@ -103,7 +103,7 @@
   "package": {
     "id": "com.qweasdhxy.shortwave",
     "name": "通知短振",
-    "version": "0.0.5",
+    "version": "0.0.8",
     "description": "将系统通知振动替换为一次短促的触感反馈。",
     "icon": "https://owngoal-dev.github.io/Apelin/icons/wiki.qaq.apelin.dev.tweak.png",
     "author": "Apelin User",

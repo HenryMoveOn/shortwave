@@ -47,27 +47,6 @@ static void NHDiag(const char *format, ...) {
     os_log_with_type(TweakLog(), OS_LOG_TYPE_DEFAULT, "%{public}s", message);
 }
 
-// 诊断日志没有历史，监听窗口只能碰运气；把探针的输出追加到 /var/tmp 下的文件，
-// 之后再读回来，通知什么时候来都不怕错过。
-static void NHFileDiag(const char *format, ...) __attribute__((format(printf, 1, 2)));
-
-static void NHFileDiag(const char *format, ...) {
-    char message[1024];
-    va_list args;
-    va_start(args, format);
-    vsnprintf(message, sizeof(message), format, args);
-    va_end(args);
-
-    FILE *file = fopen("/var/tmp/shortwave.log", "a");
-    if (file == NULL) {
-        return;
-    }
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    fprintf(file, "%ld.%03ld %s\n", (long)now.tv_sec, (long)(now.tv_usec / 1000), message);
-    fclose(file);
-}
-
 // 只列键名：抓调用栈或描述整个图案在通知路径上太慢，会让通知显示延迟。
 static NSString *NHKeys(CFTypeRef object) {
     if (object == NULL) {
@@ -164,20 +143,19 @@ static BOOL NHIsLooped(CFDictionaryRef pattern) {
 
 #pragma mark - 短振
 
+// 一次“短促有力”的触感。用系统自带的触感音 1520（pop，强）而不是 UIImpactFeedbackGenerator：
+// 后者在 SpringBoard 这种非前台宿主里常常哑掉；1520 走的是 AudioServices，
+// 只要 SpringBoard 能放声音就一定能振，并且是单次、几十毫秒的短触感。
+// 1519 是同族的 peek（更弱），需要更轻时再换。
+static const SystemSoundID NHShortTapSoundID = 1520;
+
+static void (*NHOriginalPlaySystemSound)(SystemSoundID);
+
 static void NHPlayShortTap(void) {
-    static UIImpactFeedbackGenerator *generator;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        generator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleRigid];
-    });
-    void (^play)(void) = ^{
-        [generator prepare];
-        [generator impactOccurred];
-    };
-    if ([NSThread isMainThread]) {
-        play();
+    if (NHOriginalPlaySystemSound != NULL) {
+        NHOriginalPlaySystemSound(NHShortTapSoundID);
     } else {
-        dispatch_async(dispatch_get_main_queue(), play);
+        AudioServicesPlaySystemSound(NHShortTapSoundID);
     }
     NHDiag("  -> 已换成短振");
 }
@@ -193,7 +171,6 @@ static void (*NHOriginalPlayAlertSoundWithCompletion)(SystemSoundID, void (^)(vo
 static void NHHookedPlayWithVibration(SystemSoundID soundID, id userInfo, CFDictionaryRef pattern) {
     BOOL looped = NHIsLooped(pattern);
     NHDiag("PlayWithVibration id=%u looped=%d keys=%s", (unsigned)soundID, (int)looped, NHKeys(pattern).UTF8String);
-    NHFileDiag("PlayWithVibration id=%u looped=%d keys=%s", (unsigned)soundID, (int)looped, NHKeys(pattern).UTF8String);
     if (!looped && pattern != NULL) {
         NHPlayShortTap();
         return;
@@ -218,7 +195,6 @@ static void NHLoogBareVibration(SystemSoundID soundID, const char *function) {
     }
     lastLogged = current;
     NHDiag("%s(kSystemSoundID_Vibrate)", function);
-    NHFileDiag("%s(kSystemSoundID_Vibrate)", function);
 }
 
 static void NHHookedPlaySystemSound(SystemSoundID soundID) {
@@ -249,9 +225,17 @@ static void NHHookedPlayAlertSoundWithCompletion(SystemSoundID soundID, void (^c
     }
 }
 
-// WithOptions 的真实调用约定是最后一个参数为 UInt32 flags；之前把它写成
-// CFDictionaryRef 虽然 ABI 位宽相同，但会把关键语义误判成指针。
-typedef void (*NHPlayWithOptionsProc)(SystemSoundID, void *, void *, void *, UInt32);
+// 反汇编确认的调用约定：AudioServicesPlaySystemSoundWithOptions(x0 = soundID,
+// x1 = 选项字典 CFDictionaryRef（可为 NULL）, x2 = 第三参数，恒为 0)。
+// AudioServicesPlaySystemSound / PlayAlertSound 都尾跳到 WithOptions(id, NULL, NULL)；
+// 通知走的正是 WithOptions(1007, NULL, NULL)，此时 options 为 NULL，系统用 1007 号音
+// 自带的默认振动（就是那段长振）。private 的 AudioServicesPlaySystemSoundWithVibration
+// 只是把 (userInfo, pattern) 填进选项字典再调 WithOptions，所以只要给通知换上一份
+// “单脉冲”振动图案，声音照常播放、默认长振被替换掉。
+//
+// 振动图案是遗留格式（AudioToolbox 里 verifyLegacyPattern 的报错可证）：
+// VibePattern 必须是 bool / Float32 交替对（开/关 + 时长秒），Intensity 为强度。
+typedef void (*NHPlayWithOptionsProc)(SystemSoundID, void *, void *);
 static NHPlayWithOptionsProc NHOriginalPlayWithOptions;
 static __thread BOOL NHReplacingNotificationSound;
 static double NHLastNotificationReplacement;
@@ -262,30 +246,50 @@ static double NHNow(void) {
     return (double)now.tv_sec + (double)now.tv_usec / 1000000.0;
 }
 
-static void NHHookedPlayWithOptions(SystemSoundID soundID, void *first, void *second, void *third, UInt32 flags) {
-    NHDiag("%s PlayWithOptions id=%u p1=%p p2=%p p3=%p flags=0x%x",
-           getprogname(), (unsigned)soundID, first, second, third, (unsigned)flags);
-    NHFileDiag("PlayWithOptions id=%u p1=%p p2=%p p3=%p flags=0x%x",
-               (unsigned)soundID, first, second, third, (unsigned)flags);
+// 一次短促有力的单脉冲：先振 80ms，再静 40ms，图案停在“关”的状态，不会循环。
+static NSDictionary *NHShortVibrationPattern(void) {
+    return @{
+        @"VibePattern": @[ @YES, @0.08, @NO, @0.04 ],
+        @"Intensity": @1.0,
+    };
+}
 
-    // 已确认的通知组合：1007 + 0x9。普通系统声音保留提示音，
-    // 不再把原来的 alert/vibration flags 交给系统，再补一次短触感。
-    if (!NHReplacingNotificationSound && soundID == 1007 && flags == 0x9) {
-        double now = NHNow();
-        BOOL duplicate = (now - NHLastNotificationReplacement) < 0.20;
-        NHLastNotificationReplacement = now;
-        NHFileDiag("replace notification id=1007 duplicate=%d", (int)duplicate);
-        NHPlayShortTap();
-        if (!duplicate && NHOriginalPlaySystemSound != NULL) {
+static void NHHookedPlayWithOptions(SystemSoundID soundID, void *options, void *second) {
+    // 我们主动调用 WithVibration 时，它内部会再次进入 WithOptions，直接放行避免递归。
+    if (NHReplacingNotificationSound) {
+        if (NHOriginalPlayWithOptions != NULL) {
+            NHOriginalPlayWithOptions(soundID, options, second);
+        }
+        return;
+    }
+
+    NHDiag("%s PlayWithOptions id=%u opt=%p arg2=%p", getprogname(),
+           (unsigned)soundID, options, second);
+
+    // 通知：1007 号声音，且没有携带选项字典（就是普通播放、会带默认长振）。
+    if (soundID == 1007 && options == NULL) {
+        NSDictionary *pattern = NHShortVibrationPattern();
+        if (NHOriginalPlayWithVibration != NULL) {
+            // 声音照常播放；系统给这颗音配的默认长振动被这份图案顶掉（本机实测：
+            // 声音在，振动没了——正好当作“抑制默认振动”的手段）。
             NHReplacingNotificationSound = YES;
-            NHOriginalPlaySystemSound(soundID);
+            NHOriginalPlayWithVibration(soundID, nil, (__bridge CFDictionaryRef)pattern);
             NHReplacingNotificationSound = NO;
+        } else if (NHOriginalPlayWithOptions != NULL) {
+            NHOriginalPlayWithOptions(soundID, options, second);
+        }
+        // 一次通知会连着发两次 1007（相隔约 15ms），两条都要照常放声音，
+        // 所以只对“补一次短触感”限频，不能直接丢掉整条调用。
+        double now = NHNow();
+        if ((now - NHLastNotificationReplacement) >= 0.30) {
+            NHLastNotificationReplacement = now;
+            NHPlayShortTap();
         }
         return;
     }
 
     if (NHOriginalPlayWithOptions != NULL) {
-        NHOriginalPlayWithOptions(soundID, first, second, third, flags);
+        NHOriginalPlayWithOptions(soundID, options, second);
     }
 }
 
@@ -295,7 +299,6 @@ static void (*NHOriginalAlertPlayWithCompletion)(id, SEL, id);
 static void NHHookedAlertPlayWithCompletion(id self, SEL selector, id handler) {
     NHDiag("%s TLAlert playWithCompletionHandler %s", getprogname(),
            object_getClassName(self));
-    NHFileDiag("TLAlert playWithCompletionHandler %s", object_getClassName(self));
     if (NHOriginalAlertPlayWithCompletion != NULL) {
         NHOriginalAlertPlayWithCompletion(self, selector, handler);
     }
@@ -304,7 +307,6 @@ static void NHHookedAlertPlayWithCompletion(id self, SEL selector, id handler) {
 static BOOL (*NHOriginalHapticStart)(id, SEL, NSError **);
 static BOOL NHHookedHapticStart(id self, SEL selector, NSError **error) {
     NHDiag("%s CHHapticEngine startAndReturnError", getprogname());
-    NHFileDiag("CHHapticEngine startAndReturnError");
     if (NHOriginalHapticStart != NULL) {
         return NHOriginalHapticStart(self, selector, error);
     }
@@ -314,7 +316,6 @@ static BOOL NHHookedHapticStart(id self, SEL selector, NSError **error) {
 static id (*NHOriginalHapticCreatePlayer)(id, SEL, id, NSError **);
 static id NHHookedHapticCreatePlayer(id self, SEL selector, id pattern, NSError **error) {
     NHDiag("%s CHHapticEngine createPlayerWithPattern", getprogname());
-    NHFileDiag("CHHapticEngine createPlayerWithPattern");
     if (NHOriginalHapticCreatePlayer != NULL) {
         return NHOriginalHapticCreatePlayer(self, selector, pattern, error);
     }
@@ -378,12 +379,5 @@ __attribute__((constructor)) static void TweakInitialize(void) {
                NHOriginalPlaySystemSoundWithCompletion, NHOriginalPlayAlertSoundWithCompletion,
                NHOriginalPlayWithOptions,
                NHOriginalAlertPlayWithCompletion, NHOriginalHapticStart);
-        NHFileDiag("loaded %s in %s: vib=%p ss=%p as=%p ssc=%p asc=%p opts=%p alert=%p haptic=%p",
-                   APELIN_BUILD_ID, getprogname(),
-                   NHOriginalPlayWithVibration,
-                   NHOriginalPlaySystemSound, NHOriginalPlayAlertSound,
-                   NHOriginalPlaySystemSoundWithCompletion, NHOriginalPlayAlertSoundWithCompletion,
-                   NHOriginalPlayWithOptions,
-                   NHOriginalAlertPlayWithCompletion, NHOriginalHapticStart);
     });
 }
